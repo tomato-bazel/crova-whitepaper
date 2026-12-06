@@ -1,0 +1,31 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=1.05in]{geometry}
+\usepackage{xcolor}
+\definecolor{crova}{HTML}{006C67}
+\definecolor{upstream}{HTML}{536A84}
+\input{exhibits}
+\begin{document}
+\section*{Crova benchmark exhibits}
+\section{Matched first ingest}
+{\IngestBars}
+\section{Expanded first ingest}
+\IngestTable
+\section{Revision ingest and storage footprint}
+\RevisionTable
+\clearpage
+\section{One MiB ByteStream writes}
+\ReapiSummary
+\par
+\PairedPlot
+\smallskip
+The horizontal axis is verified NativeLink latency minus Crova latency in milliseconds.
+\section{Full REAPI slate}
+\SlateTable
+\par\smallskip
+Competitor columns show median latency divided by Crova's median. Values above 1 favor Crova.
+\clearpage
+\section{Profiled write phases}
+{\ProfileBars}
+\smallskip
+Each bar reports milliseconds. CPU and elapsed SHA-256 timings describe the same phase.
+\end{document}
