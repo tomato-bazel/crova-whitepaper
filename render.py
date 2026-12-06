@@ -98,12 +98,16 @@ def reapi_summary():
     table(("Endpoint", "12 rounds (ms)", "30 rounds (ms)", "30 rounds (MiB/s)"), records)
 
 
+def paired_deltas(run, count):
+    baseline = samples(run, "crova-baseline", "1048576", "bytestream_write", count)
+    verified = samples(run, "nativelink-verified", "1048576", "bytestream_write", count)
+    by_round = {int(row["round"]): int(row["elapsed_ns"]) for row in verified}
+    return [(by_round[int(row["round"])] - int(row["elapsed_ns"])) / 1e6 for row in baseline]
+
+
 def paired_plot():
     for run, count in ((first_reapi, 12), (repeat_reapi, 30)):
-        baseline = samples(run, "crova-baseline", "1048576", "bytestream_write", count)
-        verified = samples(run, "nativelink-verified", "1048576", "bytestream_write", count)
-        delta = {int(s["round"]): int(s["elapsed_ns"]) for s in verified}
-        delta = [(delta[int(s["round"])] - int(s["elapsed_ns"])) / 1e6 for s in baseline]
+        delta = paired_deltas(run, count)
         print(r"\medskip\textbf{" + str(count) + r" paired rounds}\par")
         print(r"\setlength{\unitlength}{1mm}\begin{picture}(120,27)")
         print(r"\put(5,7){\line(1,0){108}}")
@@ -116,12 +120,11 @@ def paired_plot():
         print(f"Crova wins {sum(v > 0 for v in delta)}/{count}. Median paired advantage: {median(delta):.2f} ms.\\par")
 
 
-def slate_table():
+def slate_measurements():
     comparisons = ("buildbarn", "nativelink", "nativelink-verified")
     operations = (("Write", "bytestream_write"), ("FindMissing", "find_missing_hit_and_miss"),
                   ("First read", "bytestream_first_read"), ("Repeat read", "bytestream_repeat_read"),
                   ("Range read", "bytestream_range_read"))
-    records = []
     for size_name, size in (("4 KiB", "4096"), ("1 MiB", "1048576"), ("16 MiB", "16777216")):
         for label, operation in operations:
             count = 150 if label == "FindMissing" else 30
@@ -129,9 +132,16 @@ def slate_table():
             cells = []
             for engine in comparisons:
                 group = samples(repeat_reapi, engine, size, operation, count)
-                cells.append(r"\textemdash" if all(row.get("unsupported") == "true" for row in group)
-                             else f"{latency(group) / base:.2f}")
-            records.append((f"{size_name} {label}", f"{base:.3f}", *cells))
+                cells.append(None if all(row.get("unsupported") == "true" for row in group)
+                             else latency(group) / base)
+            yield f"{size_name} {label}", base, cells
+
+
+def slate_table():
+    records = (
+        (label, f"{base:.3f}", *(r"\textemdash" if value is None else f"{value:.2f}" for value in cells))
+        for label, base, cells in slate_measurements()
+    )
     table(("Operation", "Crova ms", "Buildbarn", "NL plain", "NL verified"), records)
 
 
@@ -142,9 +152,74 @@ def profile():
         bar(label, latency(samples(repeat_reapi, "crova", "1048576", operation, 30)), 10, ".3f")
 
 
+def summary():
+    def ingest_range(engine):
+        values = [throughput(samples(xet_run, engine, workload, "ingest", 5)) for workload in workloads]
+        return f"{min(values):.1f}–{max(values):.1f}", sum(value >= 190 for value in values)
+
+    crova, reached = ingest_range(packed)
+    xet, _ = ingest_range("xet")
+
+    def write_median(engine):
+        return latency(samples(repeat_reapi, engine, "1048576", "bytestream_write", 30))
+
+    paired = paired_deltas(first_reapi, 12) + paired_deltas(repeat_reapi, 30)
+    comparisons = list(slate_measurements())
+    scores = []
+    for index in range(3):
+        ratios = [cells[index] for _, _, cells in comparisons if cells[index] is not None]
+        score = f"{sum(ratio > 1 for ratio in ratios)}–{sum(ratio < 1 for ratio in ratios)}"
+        ties = sum(ratio == 1 for ratio in ratios)
+        if ties:
+            score += f" ({ties} tied)"
+        scores.append(score)
+    return {
+        "CrovaIngestRange": crova,
+        "XetIngestRange": xet,
+        "IngestTargetCount": str(reached),
+        "IngestFixtureCount": str(len(workloads)),
+        "CrovaWriteMedian": f"{write_median('crova-baseline'):.3f}",
+        "NativeLinkWriteMedian": f"{write_median('nativelink-verified'):.3f}",
+        "BuildbarnWriteMedian": f"{write_median('buildbarn'):.3f}",
+        "VerifiedWins": str(sum(delta > 0 for delta in paired)),
+        "PairedWriteCount": str(len(paired)),
+        "BuildbarnScore": scores[0],
+        "PlainNativeLinkScore": scores[1],
+        "VerifiedNativeLinkScore": scores[2],
+    }
+
+
+def public_results(result):
+    return [
+        "| Matched first ingest on XFS | **{CrovaIngestRange} MiB/s** | Xet at {XetIngestRange} MiB/s. Crova met the 190 MiB/s target on {IngestTargetCount} of {IngestFixtureCount} fixtures. |".format_map(result),
+        "| 1 MiB ByteStream writes, 30-round repeat | **{CrovaWriteMedian} ms** | Verified NativeLink at {NativeLinkWriteMedian} ms and Buildbarn at {BuildbarnWriteMedian} ms. |".format_map(result),
+        "| Paired 1 MiB writes with verification enabled on both engines | **{VerifiedWins} wins in {PairedWriteCount} rounds** | Crova versus verified NativeLink across both runs. |".format_map(result),
+        "| Full REAPI slate, 30-round repeat | **{BuildbarnScore} vs. Buildbarn** | Crova also went {PlainNativeLinkScore} versus plain NativeLink and {VerifiedNativeLinkScore} versus verified NativeLink. |".format_map(result),
+    ]
+
+
+result = summary()
 with Path(sys.argv[2]).open("w") as output:
     sys.stdout = output
     for name, render in (("IngestBars", ingest_bars), ("IngestTable", ingest_table),
                          ("RevisionTable", revision_table), ("ReapiSummary", reapi_summary),
                          ("PairedPlot", paired_plot), ("SlateTable", slate_table), ("ProfileBars", profile)):
         macro(name, render)
+    for name, value in result.items():
+        print(f"\\newcommand{{\\{name}}}{{{value.replace('–', '--')}}}")
+
+
+
+if len(sys.argv) == 6:
+    from hashlib import sha256
+
+    archive, template, readme = map(Path, sys.argv[3:])
+    replacements = {
+        "@DIGEST@": sha256(archive.read_bytes()).hexdigest(),
+        "@SAMPLE_COUNT@": f"{sum(map(len, rows.values())):,}",
+        "@RESULTS@": "\n".join(public_results(result)),
+    }
+    markdown = template.read_text()
+    for placeholder, value in replacements.items():
+        markdown = markdown.replace(placeholder, value)
+    readme.write_text(markdown, encoding="utf-8")
